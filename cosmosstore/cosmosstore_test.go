@@ -3,9 +3,11 @@ package cosmosstore_test
 import (
 	"context"
 	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
@@ -193,6 +195,101 @@ func TestMigrateAddsToExistingRows(t *testing.T) {
 	must(t, s3.Declare(later))
 	must(t, s3.Migrate(ctx))
 	must(t, s3.Insert(ctx, "items", ablage.Row{"id": "c", "name": "A"}))
+}
+
+// Rows written by older versions escaped special characters in their document
+// ids as %XX, which Cosmos DB does not find by id (issue #20; the
+// emulator does, so the lookup itself is not tested here). Migrate moves
+// them to their current ids.
+func TestMigrateRenamesOldDocumentIDs(t *testing.T) {
+	s := open(t)
+	must(t, s.Declare(items))
+	must(t, s.Migrate(ctx))
+	// "a~2Fb" was stored under the id "a/b" gets now.
+	ids := []string{"a/b", "a~2Fb", "x%y", "plain"}
+	for _, id := range ids {
+		must(t, s.Insert(ctx, "items", ablage.Row{"id": id, "name": id}))
+	}
+
+	// Turn the partition into what the old version wrote.
+	c, pk := containerOf(t), azcosmos.NewPartitionKeyString(partitionOf(s))
+	oldID := func(id string) string {
+		var b strings.Builder
+		b.WriteString("items|")
+		for i := 0; i < len(id); i++ {
+			if strings.IndexByte(`/\?#%`, id[i]) >= 0 || id[i] < 0x20 || id[i] == 0x7f {
+				fmt.Fprintf(&b, "%%%02X", id[i])
+			} else {
+				b.WriteByte(id[i])
+			}
+		}
+		return b.String()
+	}
+	q := azcosmos.QueryOptions{QueryParameters: []azcosmos.QueryParameter{{Name: "@t", Value: "items"}}}
+	pager := c.NewQueryItemsPager("SELECT * FROM c WHERE c.t = @t", pk, &q)
+	var docs []map[string]any
+	for pager.More() {
+		page, err := pager.NextPage(ctx)
+		must(t, err)
+		for _, it := range page.Items {
+			var d map[string]any
+			must(t, json.Unmarshal(it, &d))
+			docs = append(docs, d)
+		}
+	}
+	if len(docs) != len(ids) {
+		t.Fatalf("%d documents, want %d", len(docs), len(ids))
+	}
+	for _, d := range docs {
+		_, err := c.DeleteItem(ctx, pk, d["id"].(string), nil)
+		must(t, err)
+	}
+	for _, d := range docs {
+		d["id"] = oldID(d["r"].(string))
+		body, _ := json.Marshal(d)
+		_, err := c.CreateItem(ctx, pk, body, nil)
+		must(t, err)
+	}
+	r, err := c.ReadItem(ctx, pk, "~schema", nil)
+	must(t, err)
+	var sd map[string]any
+	must(t, json.Unmarshal(r.Value, &sd))
+	delete(sd, "ids")
+	body, _ := json.Marshal(sd)
+	_, err = c.ReplaceItem(ctx, pk, "~schema", body, nil)
+	must(t, err)
+
+	s2, err := cosmosstore.New(c, partitionOf(s))
+	must(t, err)
+	must(t, s2.Declare(items))
+	must(t, s2.Migrate(ctx))
+	for _, id := range ids {
+		// The old id may now hold another row ("a/b" under "a~2Fb").
+		if r, err := c.ReadItem(ctx, pk, oldID(id), nil); id != "plain" && err == nil {
+			var d struct{ R string }
+			must(t, json.Unmarshal(r.Value, &d))
+			if d.R == id {
+				t.Errorf("%q is still stored under its old id", id)
+			}
+		}
+		got, err := s2.Find(ctx, "items", ablage.Query{Where: ablage.Eq("id", id)})
+		must(t, err)
+		if len(got) != 1 || got[0]["name"] != id {
+			t.Errorf("Find %q = %v", id, got)
+		}
+		// The error names the row id, not the document id.
+		err = s2.Insert(ctx, "items", ablage.Row{"id": id, "name": "again"})
+		if !errors.Is(err, ablage.ErrDuplicate) || !strings.Contains(err.Error(), fmt.Sprintf("id %q", id)) {
+			t.Errorf("Insert %q again: %v, want ErrDuplicate naming the id", id, err)
+		}
+	}
+	n, err := s2.Count(ctx, "items", ablage.Cond{})
+	must(t, err)
+	if n != int64(len(ids)) {
+		t.Errorf("%d rows, want %d", n, len(ids))
+	}
+	// A second Migrate has nothing to do.
+	must(t, s2.Migrate(ctx))
 }
 
 func containerOf(*testing.T) *azcosmos.ContainerClient { return container }

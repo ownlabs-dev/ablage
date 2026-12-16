@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -56,6 +57,7 @@ func Run(t *testing.T, open Opener) {
 		{"Aggregate", testAggregate},
 		{"UpsertOn", testUpsertOn},
 		{"TooLarge", testTooLarge},
+		{"SpecialIDs", testSpecialIDs},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) { tc.fn(t, open) })
@@ -1115,5 +1117,46 @@ func testTooLarge(t *testing.T, open Opener) {
 	must(t, err)
 	if n != 0 {
 		t.Errorf("%d rows of the refused update were written", n)
+	}
+}
+
+// Ids with characters a store may have to escape (Cosmos DB document ids
+// must not hold / \ ? #) are found, changed and deleted by id, and ids that
+// look like the escaped form of another stay apart. A real Cosmos DB account
+// also fails point reads of ids holding %; the emulator does not, so this
+// test passes there either way (issue #20).
+func testSpecialIDs(t *testing.T, open Opener) {
+	s := setup(t, open)
+	special := []string{"a/b", "a~2Fb", "a%2Fb", `back\slash`, "q?x#y", "tab\tx", "~", "~h", "100%", strings.Repeat("/", 120)}
+	for _, id := range special {
+		insert(t, s, "people", ablage.Row{"id": id, "name": id})
+	}
+	for _, id := range special {
+		rows, err := s.Find(ctx, "people", ablage.Query{Where: ablage.Eq("id", id)})
+		must(t, err)
+		if len(rows) != 1 || rows[0]["name"] != id {
+			t.Errorf("find %q: %v", id, rows)
+		}
+		if err := s.Insert(ctx, "people", ablage.Row{"id": id, "name": "again"}); !errors.Is(err, ablage.ErrDuplicate) {
+			t.Errorf("insert %q again: %v", id, err)
+		}
+		n, err := s.Update(ctx, "people", ablage.Row{"visits": int64(1)}, ablage.Eq("id", id))
+		must(t, err)
+		if n != 1 {
+			t.Errorf("update %q: %d rows", id, n)
+		}
+	}
+	n, err := s.Delete(ctx, "people", ablage.Eq("id", "a/b"))
+	must(t, err)
+	if n != 1 {
+		t.Errorf("delete a/b: %d rows", n)
+	}
+	if got := ids(t, s, "people", ablage.Query{Where: ablage.Eq("id", "a~2Fb")}); len(got) != 1 {
+		t.Errorf("a~2Fb after deleting a/b: %v", got)
+	}
+	n, err = s.Count(ctx, "people", ablage.Eq("visits", int64(1)))
+	must(t, err)
+	if n != int64(len(special)-1) {
+		t.Errorf("%d rows updated, want %d", n, len(special)-1)
 	}
 }
