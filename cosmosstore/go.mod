@@ -5,7 +5,7 @@ go 1.26.0
 require (
 	github.com/Azure/azure-sdk-for-go/sdk/azcore v1.21.0
 	github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos v1.5.0
-	github.com/ownlabs-dev/ablage v0.5.0
+	github.com/ownlabs-dev/ablage v0.5.1
 )
 
 require (
