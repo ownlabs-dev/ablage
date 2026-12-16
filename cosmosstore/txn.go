@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -679,6 +680,20 @@ func describe(id string) string {
 		return "a unique value in " + strings.Split(id, "|")[1] + " is taken"
 	}
 	table, rid, _ := strings.Cut(id, "|")
+	if !strings.HasPrefix(rid, "~h") { // hashed ids cannot be told back
+		var b strings.Builder
+		for i := 0; i < len(rid); i++ {
+			if rid[i] == '~' && i+2 < len(rid) {
+				if c, err := strconv.ParseUint(rid[i+1:i+3], 16, 8); err == nil {
+					b.WriteByte(byte(c))
+					i += 2
+					continue
+				}
+			}
+			b.WriteByte(rid[i])
+		}
+		rid = b.String()
+	}
 	return fmt.Sprintf("%s id %q is taken", table, rid)
 }
 

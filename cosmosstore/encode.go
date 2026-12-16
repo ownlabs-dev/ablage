@@ -44,8 +44,16 @@ const (
 	schemaID   = "~schema"
 )
 
+// docIDVersion is the version of rowDocID that Migrate brings the documents
+// of a partition to (schemaDoc.IDs). Version 0 escaped with %XX, which
+// Cosmos DB does not find by id: the SDK puts the id into the request path,
+// and the service decodes it once more than it was encoded.
+const docIDVersion = 1
+
 // rowDocID is the document id of a row. Cosmos ids must not hold / \ ? #
-// and are at most 255 characters; those are escaped, long ids hashed.
+// and are at most 255 characters; those, % (which point reads do not
+// survive), control characters and the escape character ~ itself are
+// escaped as ~XX, long ids hashed (~h, which no escape produces).
 func rowDocID(table, id string) string {
 	var b strings.Builder
 	b.WriteString(table)
@@ -53,8 +61,8 @@ func rowDocID(table, id string) string {
 	for i := 0; i < len(id); i++ {
 		c := id[i]
 		switch {
-		case c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || c < 0x20 || c == 0x7f:
-			fmt.Fprintf(&b, "%%%02X", c)
+		case c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' || c == '~' || c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "~%02X", c)
 		default:
 			b.WriteByte(c)
 		}

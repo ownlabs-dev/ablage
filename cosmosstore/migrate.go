@@ -19,13 +19,17 @@ type schemaDoc struct {
 	PK     string                  `json:"pk"`
 	T      string                  `json:"t"`
 	Tables map[string]ablage.Table `json:"tables"`
+	IDs    int                     `json:"ids,omitempty"` // docIDVersion of the row documents
 }
 
 // Migrate implements ablage.Store. A table needs no creation; Migrate
 // records the tables in the partition's schema document, gives existing
 // rows the fields added since (NULL or the zero value), creates the guards
 // of unique indexes added to existing tables and drops those of removed
-// ones. It does not change the container; see UpdateIndexingPolicy.
+// ones. Once per partition it moves rows written by versions before the
+// current document id scheme to their new ids (ids holding / \ ? # % were
+// escaped with %XX, which Cosmos DB cannot read back by id). It does not
+// change the container; see UpdateIndexingPolicy.
 func (s *Store) Migrate(ctx context.Context) error {
 	if s.tx != nil {
 		return errors.New("cosmosstore: Migrate in a transaction")
@@ -54,6 +58,16 @@ func (s *Store) Migrate(ctx context.Context) error {
 		etag = r.ETag
 	}
 	changed := false
+	if sd.IDs < docIDVersion {
+		// Rows written by an older version may have other document ids.
+		for _, name := range sortedKeys(sd.Tables) {
+			if err := s.renameDocs(ctx, name); err != nil {
+				return err
+			}
+		}
+		sd.IDs = docIDVersion
+		changed = true
+	}
 	for _, t := range tables {
 		old, ok := sd.Tables[t.Name]
 		if ok && sameTable(old, t) {
@@ -188,6 +202,86 @@ func (s *Store) evolve(ctx context.Context, old, t ablage.Table) error {
 		}
 	}
 	return x.executeAll(ctx, ops)
+}
+
+// renameDocs gives the rows of a table the document ids rowDocID gives them
+// now. A document is created under its new id and deleted under its old one
+// in the same batch, so a failure leaves each row under one of the two; a
+// rerun moves the rest.
+func (s *Store) renameDocs(ctx context.Context, table string) error {
+	type move struct {
+		from, to string
+		etag     azcore.ETag
+		body     []byte
+	}
+	x := newTxn(s.sh)
+	b := newBuilder(ablage.Table{Name: table})
+	sql := "SELECT * FROM c WHERE c.t = " + b.param(table)
+	var moves []move
+	err := x.query(ctx, sql, b.params, func(d doc) error {
+		to := rowDocID(table, d.R)
+		if d.ID == to {
+			return nil
+		}
+		m := move{from: d.ID, to: to, etag: azcore.ETag(d.ETag)}
+		d.ID, d.ETag = to, ""
+		body, err := json.Marshal(d)
+		if err != nil {
+			return err
+		}
+		m.body = body
+		moves = append(moves, m)
+		return nil
+	})
+	if err != nil || len(moves) == 0 {
+		return err
+	}
+	// A new id can be the old id of another row (the row "a~2Fb" was stored
+	// as "a~2Fb", where "a/b" goes now): move that row first.
+	pending := map[string]bool{}
+	for _, m := range moves {
+		pending[m.from] = true
+	}
+	var ops []batchOp
+	size := 0
+	freed := map[string]bool{} // old ids deleted in ops, not yet executed
+	flush := func() error {
+		if len(ops) == 0 {
+			return nil
+		}
+		err := x.execute(ctx, ops)
+		ops, size = ops[:0], 0
+		clear(freed)
+		return err
+	}
+	for len(moves) > 0 {
+		var rest []move
+		for _, m := range moves {
+			if pending[m.to] {
+				rest = append(rest, m)
+				continue
+			}
+			if freed[m.to] || len(ops)+2 > maxBatchOps || size+len(m.body)+200 > maxBatchBytes {
+				if err := flush(); err != nil {
+					return fmt.Errorf("cosmosstore: rename documents of %s: %w", table, err)
+				}
+			}
+			ops = append(ops,
+				batchOp{kind: opDelete, id: m.from, etag: m.etag},
+				batchOp{kind: opCreate, id: m.to, body: m.body})
+			size += len(m.body) + 200
+			delete(pending, m.from)
+			freed[m.from] = true
+		}
+		if len(rest) == len(moves) {
+			return fmt.Errorf("cosmosstore: rename documents of %s: the new ids of %d rows are taken", table, len(rest))
+		}
+		moves = rest
+	}
+	if err := flush(); err != nil {
+		return fmt.Errorf("cosmosstore: rename documents of %s: %w", table, err)
+	}
+	return nil
 }
 
 // executeAll runs operations in batches; it is not atomic. Only Migrate
